@@ -9,7 +9,7 @@
          - present      -> a) EV-sign every binary we build (one PIN prompt),
                            b) ensure the drivers are Microsoft attestation-signed
                               (reuse cached signed drivers, or run sign-drivers.ps1),
-                           c) stage bin\Release minus symbols/intermediates and ZIP it.
+                           c) package the staged release as a portable ZIP and unsigned MSI.
 
   So nothing is signed or zipped on an ordinary dev machine without the token.
 
@@ -36,6 +36,7 @@ param(
   [switch]$SkipDrivers,
   [switch]$ForceDriverSign
 )
+if ([Environment]::OSVersion.Platform -ne 'Win32NT') { throw 'The Windows release build requires Windows.' }
 $ErrorActionPreference = 'Stop'
 
 # Re-entry guard: when THIS script builds the solution, the AppSandboxPackage project's
@@ -573,13 +574,8 @@ $files | ForEach-Object { Write-Host ("  " + $_.FullName.Substring($stage.Length
 $mb = [math]::Round((($files | Measure-Object Length -Sum).Sum) / 1MB, 1)
 Write-Host ("--- {0} files, {1} MB ---`n" -f $files.Count, $mb)
 
-$zip = Join-Path $bin ("AppSandbox-{0}-{1}-{2}.zip" -f $Version, $OS, $Platform.ToLower())
-if (Test-Path $zip) { Remove-Item $zip -Force }
-# Flat layout: the items sit at the zip root (file.zip\AppSandbox.exe, file.zip\drivers\...),
-# with the drivers\ / resources\ / web\ subfolders preserved - no extra parent folder.
-Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
+& (Join-Path $repo 'tools\installer\package-release.ps1') -Stage $stage -OutputDirectory $bin -Platform $Platform -Version $Version -OS $OS
 Remove-Item $stageRoot -Recurse -Force
 
 Write-Host ""
 Write-Host "==================== RELEASE READY ===================="
-Write-Host "Signed ZIP: $zip"

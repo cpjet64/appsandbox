@@ -5,6 +5,7 @@
  * tray icon. All VM orchestration is in asb_core.c (the core library).
  */
 
+#include "app_version.h"
 #include <winsock2.h>
 #include "file_transfer.h"
 #include "ui.h"
@@ -1986,7 +1987,6 @@ static void on_webview2_message(const wchar_t *json)
 }
 
 /* ---- Window creation ---- */
-
 HWND ui_create_main_window(HINSTANCE hInstance, int nCmdShow)
 {
     WNDCLASSEXW wc;
@@ -2014,7 +2014,7 @@ HWND ui_create_main_window(HINSTANCE hInstance, int nCmdShow)
         return NULL;
 
     hwnd = CreateWindowExW(
-        0, L"AppSandbox_Main", L"App Sandbox",
+        0, L"AppSandbox_Main", L"App Sandbox v" ASB_PRODUCT_VER,
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 1575, 900,
         NULL, NULL, hInstance, NULL);

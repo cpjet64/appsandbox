@@ -1,0 +1,77 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="AppSandbox" Manufacturer="AppSandbox Project" Version="$(Version)"
+           ProductCode="$(ProductCode)" UpgradeCode="8EB1E550-60BE-4EEB-B18B-FD17869951FB"
+           Scope="perMachine" InstallerVersion="500">
+    <MajorUpgrade Schedule="afterInstallExecute"
+                  DowngradeErrorMessage="A newer version of AppSandbox is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="DisableShutdown" />
+    <Property Id="REBOOT" Value="ReallySuppress" />
+    <Launch Condition="NOT RollbackDisabled" Message="AppSandbox setup requires Windows Installer rollback to be enabled." />
+    <Icon Id="AppIcon.exe" SourceFile="$(Launcher)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.exe" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="AppFolder" Name="AppSandbox" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppMenu" Name="AppSandbox" />
+    </StandardDirectory>
+
+    <Feature Id="Host" Title="AppSandbox">
+      <Files Directory="AppFolder" Include="!(bindpath.payload)\**" />
+      <Component Directory="AppFolder">
+        <File Source="$(Source)\host-update.ps1" />
+      </Component>
+      <Component Directory="AppFolder">
+        <File Source="$(Source)\update-package.ps1" />
+      </Component>
+      <Component Directory="AppFolder">
+        <File Source="$(Source)\update-preferences.ps1" />
+      </Component>
+      <Component Directory="AppFolder">
+        <File Source="$(Source)\update-dialogs.ps1" />
+      </Component>
+      <Component Directory="AppFolder">
+        <File Source="$(Source)\update-schedule.ps1" />
+      </Component>
+      <Component Id="HostConfig" Directory="AppFolder" Guid="BC7E393B-3A78-4C3D-8E19-A837AFE3BD6D">
+        <RegistryValue Root="HKLM" Key="Software\AppSandbox\Installer" Name="Version"
+                       Value="$(Version)" Type="string" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="Software\AppSandbox\Installer" Name="Platform"
+                       Value="$(Platform)" Type="string" />
+        <RegistryValue Root="HKLM" Key="Software\AppSandbox\Installer" Name="Directory"
+                       Value="[AppFolder]" Type="string" />
+      </Component>
+      <Component Id="HostMenu" Directory="AppFolder" Guid="79006DB7-C2E0-4726-84A5-7F284389D8C1">
+        <File Source="$(Launcher)" KeyPath="yes">
+          <Shortcut Id="LaunchHost" Directory="AppMenu" Name="AppSandbox" Icon="AppIcon.exe"
+                    WorkingDirectory="AppFolder" Advertise="yes" />
+          <Shortcut Id="CheckUpdates" Directory="AppMenu" Name="Check for AppSandbox updates" Icon="AppIcon.exe"
+                    WorkingDirectory="AppFolder" Advertise="yes" Arguments="--check" />
+          <Shortcut Id="UpdateSettings" Directory="AppMenu" Name="AppSandbox update settings" Icon="AppIcon.exe"
+                    WorkingDirectory="AppFolder" Advertise="yes" Arguments="--settings" />
+        </File>
+        <RemoveFolder Id="RemoveMenu" Directory="AppMenu" On="uninstall" />
+      </Component>
+    </Feature>
+
+    <Binary Id="MaintenanceExe" SourceFile="$(Guard)" />
+    <CustomAction Id="CheckHost" BinaryRef="MaintenanceExe" ExeCommand="check-$(Platform)" Return="check" />
+    <CustomAction Id="UndoMaintenance" BinaryRef="MaintenanceExe" ExeCommand="end"
+                  Execute="rollback" Impersonate="no" Return="check" />
+    <CustomAction Id="BeginMaintenance" BinaryRef="MaintenanceExe" ExeCommand="begin"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="FinishMaintenance" BinaryRef="MaintenanceExe" ExeCommand="end"
+                  Execute="commit" Impersonate="no" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="CheckHost" Before="InstallValidate" />
+      <Custom Action="UndoMaintenance" Before="BeginMaintenance" Condition="NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="BeginMaintenance" Before="ProcessComponents" Condition="NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="FinishMaintenance" Before="InstallFinalize" Condition="NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+    <UI>
+      <ProgressText Action="CheckHost" Message="Checking that AppSandbox and its headless host have exited" />
+      <Error Id="1722" Message="AppSandbox setup could not complete [2]. Use the installer for your processor, shut down your VMs, exit the app (including the tray) and stop the headless host before retrying." />
+    </UI>
+  </Package>
+</Wix>

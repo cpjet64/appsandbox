@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include "ui.h"
 #include "headless.h"
+#include "host_lock.h"
+#include "update_monitor.h"
 #include "../backend_win/gpu_broker.h"
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine, int nCmdShow)
@@ -40,14 +42,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
        fixed string = path-independent. OS auto-releases on crash.
        The handle is intentionally held (leaked) for the process lifetime. */
     {
-        HANDLE inst_mutex = CreateMutexW(NULL, FALSE, L"Global\\AppSandboxCoreHost");
-        if (inst_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-            MessageBoxW(NULL,
-                L"AppSandbox is already running (either the app window or the "
-                L"headless service). Only one can run at a time.",
-                L"App Sandbox", MB_ICONINFORMATION | MB_OK);
+        DWORD error = acquire_host_lock();
+        if (error != ERROR_SUCCESS) {
+            MessageBoxW(NULL, host_lock_message(error), L"App Sandbox", MB_ICONINFORMATION | MB_OK);
             OleUninitialize();
-            return 0;
+            return error == ERROR_ALREADY_EXISTS ? 0 : 1;
         }
     }
 
@@ -58,6 +57,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
         OleUninitialize();
         return 1;
     }
+
+    if (!pCmdLine || wcscmp(pCmdLine, L"--updates-managed") != 0) start_gui_update_monitor();
 
     /* Message loop */
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {

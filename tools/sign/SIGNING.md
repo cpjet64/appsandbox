@@ -122,6 +122,8 @@ tools\sign\make-release.ps1 -Platform ARM64  # Windows on ARM
   total.** (If `bin\Release\drivers-signed\` already exists it's reused — no resubmit.)
 - **If the YubiKey is out:** stops after the build — no signing, no ZIP.
 
+The Windows packaging step also emits an unsigned MSI beside the ZIP. WiX 5 is required to build the pair. See [Windows installer and updater](../installer/README.md) for the standalone build and validation commands.
+
 Switches: `-NoBuild`, `-SkipDrivers`, `-ForceDriverSign`, `-Version <v>`. The version comes
 from `Directory.Build.props` unless `-Version` overrides it.
 

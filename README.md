@@ -64,7 +64,8 @@ Run GPU-accelerated apps and enjoy a smooth desktop at up to **120 Hz** in Windo
 
 ## Get started
 
-- **Windows 11 Home or Pro** — Extract the ZIP, run **AppSandbox.exe** as administrator and enable **Virtual Machine Platform** if prompted.
+- **Windows 11 Home or Pro, portable ZIP** — Extract the ZIP, run **AppSandbox.exe** as administrator and enable **Virtual Machine Platform** if prompted. In updater-enabled releases, **AppSandboxLauncher.exe** opens portable update settings and manual checks.
+- **Windows installer** — When a release includes an MSI for your processor, open it and launch **AppSandbox** from Start. Use **AppSandbox update settings** to choose a check interval or turn checks off. [Installation, portable migration, and updates](tools/installer/README.md)
 - **macOS 27+ on Apple silicon** — Extract the ZIP and open **AppSandbox.app**.
 
 <p align="center"><img src="docs/app-sandbox-list.png" width="720" alt="App Sandbox on Mac with Windows, Ubuntu and macOS running"></p>

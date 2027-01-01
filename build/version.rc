@@ -51,6 +51,9 @@ BEGIN
             VALUE "OriginalFilename", ASB_STR(ASB_ORIG_FILENAME)
             VALUE "ProductName",      "App Sandbox"
             VALUE "ProductVersion",   ASB_STR(ASB_VERSION_STR)
+#ifdef ASB_HOST_MAINTENANCE
+            VALUE "Comments",         "AppSandbox host maintenance protocol 1"
+#endif
         END
     END
     BLOCK "VarFileInfo"

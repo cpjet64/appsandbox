@@ -14,6 +14,8 @@
 #include <stdarg.h>
 
 #include "headless.h"
+#include "host_lock.h"
+#include "app_version.h"
 #include "hcn_network.h"
 #include "ui.h"
 #include "asb_events.h"
@@ -44,16 +46,6 @@
 #pragma comment(lib, "advapi32.lib")
 
 #define ASB_API_VERSION  "v1"
-/* Product version derives from Directory.Build.props (the single source of truth):
-   Directory.Build.targets passes AsbVersionShort in as the unquoted ASB_VERSION_SHORT
-   define, stringized here exactly as build\version.rc does for the binary VERSIONINFO.
-   The fallback keeps a standalone compile (without the MSBuild define) valid. */
-#define ASB_VER_STR2(x) #x
-#define ASB_VER_STR(x)  ASB_VER_STR2(x)
-#ifndef ASB_VERSION_SHORT
-#define ASB_VERSION_SHORT 0.0.0
-#endif
-#define ASB_PRODUCT_VER  ASB_VER_STR(ASB_VERSION_SHORT)
 
 /* forward decls (used by the event callbacks defined below) */
 static void broadcast_event(const char *json);
@@ -2755,7 +2747,7 @@ void asb_api_stop(void)
 
 int run_headless(HINSTANCE hInst, const wchar_t *cmdline)
 {
-    HANDLE mtx, bt;
+    HANDLE bt;
 
     (void)cmdline;
     open_log();
@@ -2788,15 +2780,10 @@ int run_headless(HINSTANCE hInst, const wchar_t *cmdline)
         return 3;
     }
 
-    mtx = CreateMutexW(NULL, FALSE, L"Global\\AppSandboxCoreHost");
-    if (!mtx) { hlog(L"FATAL: CreateMutex failed (%lu).", GetLastError()); return 1; }
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        /* cli_fail, not just hlog: the loser's open_log failed (the running
-           daemon holds headless.log with share-deny), so a log-only message
-           would vanish -- tell the launching console/user directly. */
-        cli_fail(L"AppSandbox is already running (the app window or another "
-                 L"headless daemon). Only one instance can run at a time.");
-        return 2;
+    DWORD lock_error = acquire_host_lock();
+    if (lock_error != ERROR_SUCCESS) {
+        cli_fail(host_lock_message(lock_error));
+        return lock_error == ERROR_ALREADY_EXISTS ? 2 : 1;
     }
     hlog(L"single-instance lock acquired.");
 
@@ -2816,7 +2803,5 @@ int run_headless(HINSTANCE hInst, const wchar_t *cmdline)
     asb_cleanup();
     hlog(L"cleaned up (VMs terminated). exit 0.");
     if (g_log) { fclose(g_log); g_log = NULL; }
-    ReleaseMutex(mtx);
-    CloseHandle(mtx);
     return 0;
 }
