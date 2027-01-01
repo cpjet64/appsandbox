@@ -9,6 +9,7 @@
 #include <dwmapi.h>
 #include "WebView2.h"
 #include "agent_overlay.h"
+#include "mouse_buttons.h"
 #include "viewer_options.h"
 #include "file_explorer.h"
 #include "headless_vm.h"
@@ -575,54 +576,52 @@ BOOL agent_overlay_mouse(AgentOverlay *s,UINT message,WPARAM keys,LPARAM positio
     BOOL down=FALSE,up=FALSE,hit;
     UINT bit=0;
     wchar_t json[256];
-    TRACKMOUSEEVENT track;
     if (!s) return FALSE;
     switch (message) {
-    case WM_MOUSEMOVE:case WM_MOUSELEAVE:case WM_LBUTTONDOWN:case WM_LBUTTONUP:
-    case WM_RBUTTONDOWN:case WM_RBUTTONUP:case WM_MBUTTONDOWN:case WM_MBUTTONUP:
-    case WM_MOUSEWHEEL:case WM_MOUSEHWHEEL:break;
-    default:return FALSE;
-    }
-    if (message==WM_MOUSEWHEEL || message==WM_MOUSEHWHEEL) ScreenToClient(s->notify,&point);
-    HWND target=point.y<s->bar_height?s->notify:s->render;
-    if (message==WM_MOUSEMOVE || message==WM_LBUTTONDOWN || message==WM_RBUTTONDOWN || message==WM_MBUTTONDOWN ||
-        message==WM_LBUTTONUP || message==WM_RBUTTONUP || message==WM_MBUTTONUP)
-        fullscreen_pointer(s,point,(keys&(MK_LBUTTON|MK_RBUTTON|MK_MBUTTON))!=0 && !agent_overlay_hit_test(s,point));
-    switch (message) {
+    case WM_CAPTURECHANGED:
+        if (s->mouse_buttons && (HWND)position!=s->render && (HWND)position!=s->notify)
+            agent_overlay_cancel_input(s);
+        return FALSE;
     case WM_MOUSEMOVE:kind=L"move";break;
-    case WM_LBUTTONDOWN:kind=L"down";button=0;down=TRUE;break;
-    case WM_LBUTTONUP:kind=L"up";button=0;up=TRUE;break;
-    case WM_RBUTTONDOWN:kind=L"down";button=2;down=TRUE;break;
-    case WM_RBUTTONUP:kind=L"up";button=2;up=TRUE;break;
-    case WM_MBUTTONDOWN:kind=L"down";button=1;down=TRUE;break;
-    case WM_MBUTTONUP:kind=L"up";button=1;up=TRUE;break;
     case WM_MOUSEWHEEL:kind=L"wheel";delta=(SHORT)HIWORD(keys);break;
     case WM_MOUSEHWHEEL:kind=L"hwheel";delta=(SHORT)HIWORD(keys);break;
     case WM_MOUSELEAVE:point.x=point.y=-1;fullscreen_pointer(s,point,FALSE);leave(s);return FALSE;
-    default:return FALSE;
+    default: {
+        UINT id=win_mouse_button(message,keys);
+        if (id==INPUT_BTN_COUNT) return FALSE;
+        /* DOM button numbers put middle before right. */
+        button=id==INPUT_BTN_MIDDLE?1:id==INPUT_BTN_RIGHT?2:(int)id;
+        down=win_mouse_button_down(message);
+        up=!down;
+        kind=down?L"down":L"up";
+        bit=1u<<button;
     }
-    if (button>=0) bit=1u<<button;
+    }
+    if (message==WM_MOUSEWHEEL || message==WM_MOUSEHWHEEL) ScreenToClient(s->notify,&point);
+    HWND target=point.y<s->bar_height?s->notify:s->render;
     hit=agent_overlay_hit_test(s,point);
+    if (message==WM_MOUSEMOVE || down || up)
+        fullscreen_pointer(s,point,(keys&(MK_LBUTTON|MK_RBUTTON|MK_MBUTTON|MK_XBUTTON1|MK_XBUTTON2))!=0 && !hit);
     if (up && (s->mouse_buttons&bit)) {
         s->mouse_buttons&=~bit;
         if (!s->mouse_buttons && (GetCapture()==s->notify || GetCapture()==s->render)) ReleaseCapture();
         if (!hit) { leave(s);return TRUE; }
     } else if (!hit) {
         leave(s);
+        if (s->mouse_buttons) {
+            if (down) s->mouse_buttons|=bit;
+            return TRUE;
+        }
         if (down && (!IsRectEmpty(&s->options_bounds) || !IsRectEmpty(&s->submenu_bounds)))
             agent_overlay_cancel_input(s);
         return FALSE;
     }
-    if (down) {
-        s->mouse_buttons|=bit;
-        SetCapture(target);
-    }
+    if (down) win_capture_mouse_button(target,&s->mouse_buttons,(UINT)button,TRUE);
     swprintf_s(json,ARRAYSIZE(json),L"{\"type\":\"input\",\"kind\":\"%s\",\"x\":%.3f,\"y\":%.3f,\"button\":%d,\"delta\":%d}",
         kind,point.x/s->dpi,point.y/s->dpi,button,delta);
     s->webview->lpVtbl->PostWebMessageAsJson(s->webview,json);
     s->hovered=TRUE;
-    track.cbSize=sizeof(track);track.dwFlags=TME_LEAVE;track.dwHoverTime=0;
-    track.hwndTrack=target;
+    TRACKMOUSEEVENT track={sizeof(track),TME_LEAVE,target,0};
     TrackMouseEvent(&track);
     return TRUE;
 }
@@ -632,7 +631,8 @@ void agent_overlay_cancel_input(AgentOverlay *s)
     if (!s) return;
     POINT outside={-1,-1};fullscreen_pointer(s,outside,FALSE);
     leave(s);
-    if (s->mouse_buttons && (GetCapture()==s->notify || GetCapture()==s->render)) ReleaseCapture();
+    BOOL captured=s->mouse_buttons && (GetCapture()==s->notify || GetCapture()==s->render);
     s->mouse_buttons=0;
+    if (captured) ReleaseCapture();
     if (s->webview) s->webview->lpVtbl->PostWebMessageAsJson(s->webview,L"{\"type\":\"input\",\"kind\":\"cancel\"}");
 }

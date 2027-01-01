@@ -41,6 +41,7 @@
 #include "viewer_options.h"
 #include "idd_io.h"
 #include "vm_display_idd.h"
+#include "mouse_buttons.h"
 #include "asb_core.h"
 #include "../core/input_router.h"
 #include "../core/api_json.h"
@@ -527,12 +528,14 @@ static LRESULT CALLBACK idd_render_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     case WM_MOUSEMOVE:
     case WM_LBUTTONDOWN: case WM_LBUTTONUP:
     case WM_RBUTTONDOWN: case WM_RBUTTONUP:
-    case WM_MBUTTONDOWN: case WM_MBUTTONUP: {
+    case WM_MBUTTONDOWN: case WM_MBUTTONUP:
+    case WM_XBUTTONDOWN: case WM_XBUTTONUP: {
         POINT pt={(SHORT)LOWORD(lp),(SHORT)HIWORD(lp)};
         MapWindowPoints(hwnd,GetParent(hwnd),&pt,1);
         return SendMessageW(GetParent(hwnd),msg,wp,MAKELPARAM(pt.x,pt.y));
     }
     case WM_MOUSEWHEEL:
+    case WM_CAPTURECHANGED:
     case WM_MOUSELEAVE:
     case WM_KEYDOWN: case WM_KEYUP:
     case WM_SYSKEYDOWN: case WM_SYSKEYUP:
@@ -719,7 +722,7 @@ static void idd_update_relative_mouse(VmDisplayIdd *d)
 
 static void idd_flush_mouse_buttons(VmDisplayIdd *d)
 {
-    for (UINT button = INPUT_BTN_LEFT; button <= INPUT_BTN_MIDDLE; button++) {
+    for (UINT button = INPUT_BTN_LEFT; button < INPUT_BTN_COUNT; button++) {
         if (d->mouse_buttons & (1u << button))
             send_input(d, INPUT_MOUSE_BUTTON, button, 0, 0);
     }
@@ -1443,187 +1446,155 @@ int asb_audio_read(AsbAudioSession *session, void *data, int size, int idle)
     return recv_exact(session->context, (SOCKET)session->socket, data, size, idle ? RECV_AUDIO : RECV_PAYLOAD);
 }
 
-static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
+typedef struct {
+    IAudioClient *client;
+    IAudioRenderClient *render;
+    HANDLE event;
+    UINT32 capacity;
+    BOOL started;
+} IddAudioOutput;
+
+static void idd_close_audio_output(IddAudioOutput *out)
 {
-    VmDisplayIdd *d = (VmDisplayIdd *)param;
-    HRESULT hr;
-    BOOL com_ok = FALSE;
-    IMMDeviceEnumerator *pEnum = NULL;
-    IMMDevice *pDev = NULL;
-    IAudioClient *pAC = NULL;
-    IAudioRenderClient *pRC = NULL;
-    WAVEFORMATEX *renderfmt = NULL;
-    UINT32 buf_frames = 0;
-    UINT32 render_block_align = 0;
-    HANDLE render_event = NULL;
-    HANDLE audio_task = NULL;
-    DWORD audio_task_index = 0;
-    AsbAudioSession session;
-    const AudioHeader *hdr = &session.format;
-    BOOL stream_started = FALSE;
-    BOOL session_logged = FALSE;
-    int  header_misses = 0;
+    if (out->started) IAudioClient_Stop(out->client);
+    if (out->render) IAudioRenderClient_Release(out->render);
+    if (out->client) IAudioClient_Release(out->client);
+    if (out->event) CloseHandle(out->event);
+    *out = (IddAudioOutput){0};
+}
 
-    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE)
-        com_ok = TRUE;
-    audio_task = AvSetMmThreadCharacteristicsW(L"Audio", &audio_task_index);
+static HRESULT idd_open_audio_output(IddAudioOutput *out, const AudioHeader *hdr)
+{
+    IMMDeviceEnumerator *devices = NULL;
+    IMMDevice *device = NULL;
+    HRESULT hr = CoCreateInstance(&AUDIO_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                  &AUDIO_IID_IMMDeviceEnumerator, (void **)&devices);
+    if (SUCCEEDED(hr)) {
+        hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(devices, eRender, eConsole, &device);
+        IMMDeviceEnumerator_Release(devices);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = IMMDevice_Activate(device, &AUDIO_IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&out->client);
+        IMMDevice_Release(device);
+    }
+    if (FAILED(hr)) return hr;
 
-    /* Outer retry loop — keep trying to connect to the guest capture helper */
-    while (!d->stop) {
-        GUID svc; hcs_service_guid(d->os_type, 4, &svc);
-        SOCKET s = connect_to_hv_service(&d->runtime_id, &svc, 1000);
-        if (s == INVALID_SOCKET) {
-            int wait;
-            for (wait = 0; wait < 2000 && !d->stop; wait += 200)
-                Sleep(200);
+    /* Use the guest format and let WASAPI convert to the endpoint's mix format. */
+    WAVEFORMATEX format = {hdr->format_tag, hdr->channels, hdr->sample_rate,
+        hdr->sample_rate * hdr->block_align, hdr->block_align, hdr->bits_per_sample, 0};
+    hr = IAudioClient_Initialize(out->client, AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY |
+        AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 400000, 0, &format, NULL);
+    if (FAILED(hr)) return hr;
+    hr = IAudioClient_GetBufferSize(out->client, &out->capacity);
+    if (FAILED(hr)) return hr;
+    hr = IAudioClient_GetService(out->client, &AUDIO_IID_IAudioRenderClient, (void **)&out->render);
+    if (FAILED(hr)) return hr;
+    out->event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!out->event) return HRESULT_FROM_WIN32(GetLastError());
+    return IAudioClient_SetEventHandle(out->client, out->event);
+}
+
+static HRESULT idd_play_audio(VmDisplayIdd *d, IddAudioOutput *out, const AsbAudioSession *session, UINT32 frames)
+{
+    if (!out->client) {
+        HRESULT hr = idd_open_audio_output(out, &session->format);
+        if (FAILED(hr)) return hr;
+        idd_log(d, L"Audio render buffer: %lu frames.", out->capacity);
+    }
+    UINT32 offset = 0;
+    ULONGLONG last_progress = GetTickCount64();
+    while (offset < frames && !d->stop && !d->audio_muted) {
+        UINT32 padding;
+        BYTE *dst;
+        HRESULT hr = IAudioClient_GetCurrentPadding(out->client, &padding);
+        if (FAILED(hr)) return hr;
+        if (!padding && out->capacity > 1) {
+            padding = out->capacity / 2;
+            hr = IAudioRenderClient_GetBuffer(out->render, padding, &dst);
+            if (FAILED(hr)) return hr;
+            hr = IAudioRenderClient_ReleaseBuffer(out->render, padding, AUDCLNT_BUFFERFLAGS_SILENT);
+            if (FAILED(hr)) return hr;
+        }
+        if (!out->capacity || padding > out->capacity) return E_UNEXPECTED;
+        if (padding == out->capacity) {
+            if (GetTickCount64() - last_progress >= 500) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            if (WaitForSingleObject(out->event, 100) == WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
             continue;
         }
-
-        /* Read one-shot AudioHeader.
-           The guest closes without sending a header when the VAD endpoint
-           isn't ready yet (e.g. before user login / audio stack init).
-           Log only the first miss per run so we don't spam. */
-        if (!asb_audio_open(&session, d->vm_id, s, d)) {
-            if (header_misses == 0)
-                idd_log(d, L"Audio header bad/absent - guest not ready, retrying quietly.");
-            header_misses++;
-            goto session_cleanup;
-        }
-
-        idd_log(d, L"Audio connected (GUID :0004).");
-        session_logged = TRUE;
-        header_misses = 0;
-
-        idd_log(d, L"Audio header: %lu Hz, %u ch, %u bits, tag=%u.",
-                 hdr->sample_rate, hdr->channels, hdr->bits_per_sample, hdr->format_tag);
-
-        /* Set up WASAPI render on the default endpoint */
-        hr = CoCreateInstance(&AUDIO_CLSID_MMDeviceEnumerator, NULL,
-                               CLSCTX_ALL, &AUDIO_IID_IMMDeviceEnumerator,
-                               (void **)&pEnum);
-        if (FAILED(hr)) { idd_log(d, L"Audio: CoCreateInstance failed 0x%08lX.", hr); goto session_cleanup; }
-
-        hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(pEnum, eRender, eConsole, &pDev);
-        if (FAILED(hr)) { idd_log(d, L"Audio: GetDefaultAudioEndpoint failed 0x%08lX.", hr); goto session_cleanup; }
-
-        hr = IMMDevice_Activate(pDev, &AUDIO_IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&pAC);
-        if (FAILED(hr)) { idd_log(d, L"Audio: Activate failed 0x%08lX.", hr); goto session_cleanup; }
-
-        /* Build the source format exactly matching what the guest is sending.
-           We deliberately do NOT call GetMixFormat: we never use the host's
-           mix format (Initialize runs with AUTOCONVERTPCM, so WASAPI converts
-           our renderfmt to whatever the endpoint needs). On some endpoints
-           (seen on AMD HD Audio) GetMixFormat returns
-           AUDCLNT_E_UNSUPPORTED_FORMAT for the configured default format,
-           which would needlessly kill the whole audio path. */
-        renderfmt = (WAVEFORMATEX *)CoTaskMemAlloc(sizeof(WAVEFORMATEX));
-        if (!renderfmt) goto session_cleanup;
-        ZeroMemory(renderfmt, sizeof(WAVEFORMATEX));
-        renderfmt->wFormatTag      = hdr->format_tag;
-        renderfmt->nChannels       = hdr->channels;
-        renderfmt->nSamplesPerSec  = hdr->sample_rate;
-        renderfmt->wBitsPerSample  = hdr->bits_per_sample;
-        renderfmt->nBlockAlign     = hdr->block_align;
-        renderfmt->nAvgBytesPerSec = renderfmt->nSamplesPerSec * renderfmt->nBlockAlign;
-        renderfmt->cbSize          = 0;
-        render_block_align         = renderfmt->nBlockAlign;
-
-        hr = IAudioClient_Initialize(pAC, AUDCLNT_SHAREMODE_SHARED,
-                                      AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
-                                      AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY |
-                                      AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                      400000, 0, renderfmt, NULL);
-        if (FAILED(hr)) {
-            idd_log(d, L"Audio: IAudioClient::Initialize failed 0x%08lX.", hr);
-            goto session_cleanup;
-        }
-
-        hr = IAudioClient_GetBufferSize(pAC, &buf_frames);
-        if (FAILED(hr)) goto session_cleanup;
-
-        hr = IAudioClient_GetService(pAC, &AUDIO_IID_IAudioRenderClient, (void **)&pRC);
-        if (FAILED(hr)) goto session_cleanup;
-
-        render_event = CreateEventW(NULL, FALSE, FALSE, NULL);
-        if (!render_event) goto session_cleanup;
-        hr = IAudioClient_SetEventHandle(pAC, render_event);
-        if (FAILED(hr)) goto session_cleanup;
-
-        idd_log(d, L"Audio render buffer: %lu frames.", buf_frames);
-
-        /* Receive loop */
-        while (!d->stop) {
-            UINT32 frames_in_payload = asb_audio_receive(&session);
-            UINT32 frame_offset = 0;
-            if (!frames_in_payload) break;
-            while (frame_offset < frames_in_payload && !d->stop && !d->audio_muted) {
-                UINT32 padding, free_frames, frames_to_write;
-                BYTE *dst;
-                hr = IAudioClient_GetCurrentPadding(pAC, &padding);
-                if (FAILED(hr) || padding > buf_frames) goto session_cleanup;
-                if (padding == 0 && buf_frames > 1) {
-                    UINT32 lead_frames = buf_frames / 2;
-                    hr = IAudioRenderClient_GetBuffer(pRC, lead_frames, &dst);
-                    if (FAILED(hr)) goto session_cleanup;
-                    hr = IAudioRenderClient_ReleaseBuffer(pRC, lead_frames, AUDCLNT_BUFFERFLAGS_SILENT);
-                    if (FAILED(hr)) goto session_cleanup;
-                    padding = lead_frames;
-                }
-                free_frames = buf_frames - padding;
-                if (!free_frames) {
-                    DWORD wait = WaitForSingleObject(render_event, 100);
-                    if (wait == WAIT_FAILED) goto session_cleanup;
-                    continue;
-                }
-                frames_to_write = frames_in_payload - frame_offset;
-                if (frames_to_write > free_frames) frames_to_write = free_frames;
-                hr = IAudioRenderClient_GetBuffer(pRC, frames_to_write, &dst);
-                if (FAILED(hr)) goto session_cleanup;
-                memcpy(dst, session.pcm + (size_t)frame_offset * render_block_align,
-                    (size_t)frames_to_write * render_block_align);
-                hr = IAudioRenderClient_ReleaseBuffer(pRC, frames_to_write, 0);
-                if (FAILED(hr)) goto session_cleanup;
-                frame_offset += frames_to_write;
-                if (!stream_started) {
-                    ResetEvent(render_event);
-                    hr = IAudioClient_Start(pAC);
-                    if (FAILED(hr)) goto session_cleanup;
-                    stream_started = TRUE;
-                }
-            }
-        }
-
-session_cleanup:
-        asb_audio_close(&session);
-        if (stream_started && pAC) {
-            IAudioClient_Stop(pAC);
-            stream_started = FALSE;
-        }
-        if (pRC)    { IAudioRenderClient_Release(pRC);    pRC = NULL; }
-        if (pAC)    { IAudioClient_Release(pAC);          pAC = NULL; }
-        if (render_event) { CloseHandle(render_event); render_event = NULL; }
-        if (pDev)   { IMMDevice_Release(pDev);            pDev = NULL; }
-        if (pEnum)  { IMMDeviceEnumerator_Release(pEnum); pEnum = NULL; }
-        if (renderfmt) { CoTaskMemFree(renderfmt); renderfmt = NULL; }
-
-        closesocket(s);
-        if (session_logged) {
-            idd_log(d, L"Audio session ended.");
-            session_logged = FALSE;
-        }
-
-        if (d->stop) break;
-        /* Back off when the guest keeps rejecting us (VAD not ready) */
-        {
-            int wait, delay = header_misses > 3 ? 5000 : 500;
-            for (wait = 0; wait < delay && !d->stop; wait += 100)
-                Sleep(100);
+        UINT32 count = min(frames - offset, out->capacity - padding);
+        hr = IAudioRenderClient_GetBuffer(out->render, count, &dst);
+        if (FAILED(hr)) return hr;
+        size_t align = session->format.block_align;
+        memcpy(dst, session->pcm + offset * align, count * align);
+        hr = IAudioRenderClient_ReleaseBuffer(out->render, count, 0);
+        if (FAILED(hr)) return hr;
+        offset += count;
+        last_progress = GetTickCount64();
+        if (!out->started) {
+            ResetEvent(out->event);
+            hr = IAudioClient_Start(out->client);
+            if (FAILED(hr)) return hr;
+            out->started = TRUE;
         }
     }
+    return S_OK;
+}
 
-    if (audio_task) AvRevertMmThreadCharacteristics(audio_task);
-    if (com_ok)  CoUninitialize();
+static void idd_receive_audio(VmDisplayIdd *d, AsbAudioSession *session)
+{
+    IddAudioOutput out = {0};
+    ULONGLONG retry_at = 0;
+    HRESULT last_error = S_OK;
+    while (!d->stop) {
+        UINT32 frames = asb_audio_receive(session);
+        if (!frames) break;
+        /* Mic replies share this stream with playback. Keep reading them even
+           when the host has no speaker or its output device has been removed. */
+        if (d->audio_muted || GetTickCount64() < retry_at) continue;
+        HRESULT hr = idd_play_audio(d, &out, session, frames);
+        if (FAILED(hr)) {
+            if (hr != last_error) idd_log(d, L"Audio output unavailable (0x%08lX), retrying.", hr);
+            idd_close_audio_output(&out);
+            retry_at = GetTickCount64() + 2000;
+        }
+        last_error = hr;
+    }
+    idd_close_audio_output(&out);
+}
+
+static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
+{
+    VmDisplayIdd *d = param;
+    HRESULT init = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    DWORD task_index = 0;
+    HANDLE task = AvSetMmThreadCharacteristicsW(L"Audio", &task_index);
+    int header_misses = 0;
+    while (!d->stop) {
+        GUID service;
+        hcs_service_guid(d->os_type, 4, &service);
+        SOCKET socket = connect_to_hv_service(&d->runtime_id, &service, 1000);
+        int delay = 2000;
+        if (socket != INVALID_SOCKET) {
+            AsbAudioSession session;
+            if (asb_audio_open(&session, d->vm_id, socket, d)) {
+                header_misses = 0;
+                idd_log(d, L"Audio connected (GUID :0004).");
+                idd_log(d, L"Audio header: %lu Hz, %u ch, %u bits, tag=%u.", session.format.sample_rate,
+                        session.format.channels, session.format.bits_per_sample, session.format.format_tag);
+                idd_receive_audio(d, &session);
+                idd_log(d, L"Audio session ended.");
+            } else if (!header_misses++) {
+                idd_log(d, L"Audio header bad/absent - guest not ready, retrying quietly.");
+            }
+            asb_audio_close(&session);
+            closesocket(socket);
+            delay = header_misses > 3 ? 5000 : 500;
+        }
+        for (int ms = 0; ms < delay && !d->stop; ms += 100) Sleep(100);
+    }
+    if (task) AvRevertMmThreadCharacteristics(task);
+    if (SUCCEEDED(init)) CoUninitialize();
     return 0;
 }
 
@@ -3938,7 +3909,7 @@ static DWORD idd_sharing_state(VmDisplayIdd *d, AsbMicrophoneStatus mic)
 {
     if (!d->mic_menu) mic.supported = 0;
     VmInstance *vm = asb_find_vm_by_id(d->vm_id);
-    int usb = vm && vm->usb_eject_supported && d->usb_menu && !d->usb_changing ? hcs_get_usb(vm, NULL, NULL) : -1;
+    int usb = d->usb_menu && !d->usb_changing ? hcs_get_usb(vm, NULL, NULL) : -1;
     return asb_viewer_sharing_state(mic, TRUE, d->audio_muted, d->share_clipboard,
         agent_overlay_is_ready(d->agent_overlay) && asb_file_supported(d->vm_id), usb);
 }
@@ -4040,7 +4011,7 @@ static void usb_menu(HMENU menu, UINT64 vm_id)
         if (!DeleteMenu(menu, 0, MF_BYPOSITION)) return;
     UsbSelection devices[64];
     VmInstance *vm = asb_find_vm_by_id(vm_id);
-    int connected = vm && vm->usb_eject_supported ? hcs_get_usb(vm, devices, NULL) : -1;
+    int connected = hcs_get_usb(vm, devices, NULL);
     if (connected < 0) {
         AppendMenuW(menu, MF_GRAYED, 0, L"USB devices are unavailable");
         return;
@@ -4065,8 +4036,11 @@ static void usb_menu(HMENU menu, UINT64 vm_id)
             }
             MENUITEMINFOW item = {sizeof(item)};
             size_t remaining = ARRAYSIZE(label) - (out - label);
-            if (available) wcscpy_s(out, remaining, L"\tConnect");
-            else usb_action(&devices[i], &item.fState, out, remaining);
+            if (!available) usb_action(&devices[i], &item.fState, out, remaining);
+            else if (devices[i].storage && !vm->usb_eject_supported) {
+                item.fState = MFS_DISABLED;
+                wcscpy_s(out, remaining, L"\tUpdate guest for safe eject");
+            } else wcscpy_s(out, remaining, L"\tConnect");
             item.fMask = MIIM_STRING | MIIM_DATA | MIIM_ID | MIIM_STATE;
             item.dwTypeData = label;
             item.dwItemData = _wcstoui64(devices[i].device_id + 4, NULL, 16);
@@ -4145,7 +4119,7 @@ static DWORD WINAPI change_usb(void *arg)
 static void select_usb(VmDisplayIdd *d, BOOL connect, UINT64 key)
 {
     VmInstance *vm = asb_find_vm_by_id(d->vm_id);
-    if (!vm || !vm->usb_eject_supported) return;
+    if (!vm) return;
     UsbSelection devices[ASB_USB_PORTS];
     const UsbSelection *device = NULL;
     if (!connect) {
@@ -4285,13 +4259,24 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
     }
-    if (d && d->grid_panel && msg>=WM_MOUSEFIRST && msg<=WM_MOUSELAST) return 0;
+    BOOL xbutton = msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP;
+    if (d && d->grid_panel && msg>=WM_MOUSEFIRST && msg<=WM_MOUSELAST) return xbutton;
     if (d && (msg==WM_MOUSEMOVE || msg==WM_NCMOUSEMOVE)) agent_overlay_pointer_activity(d->agent_overlay);
-    if (d && !d->mouse_buttons && agent_overlay_mouse(d->agent_overlay, msg, wp, lp)) return 0;
-    if (d && d->bar_height && msg>=WM_MOUSEMOVE && msg<=WM_MBUTTONDBLCLK) {
+    if (d && !d->mouse_buttons && agent_overlay_mouse(d->agent_overlay, msg, wp, lp)) return xbutton;
+    if (d && d->bar_height && ((msg>=WM_MOUSEMOVE && msg<=WM_MBUTTONDBLCLK) || xbutton)) {
         int y=(SHORT)HIWORD(lp)-d->bar_height;
-        if (y<0 && !d->mouse_buttons) return 0;
+        if (y<0 && !d->mouse_buttons) return xbutton;
         lp=MAKELPARAM(LOWORD(lp),y);
+    }
+    UINT button = win_mouse_button(msg, wp);
+    if (xbutton || button < INPUT_BTN_COUNT) {
+        BOOL down = win_mouse_button_down(msg);
+        if (d && button < INPUT_BTN_COUNT && (down ? d->mouse_in : (d->mouse_buttons & (1u << button)))) {
+            idd_pointer_event_position(d, msg, lp);
+            send_input(d, INPUT_MOUSE_BUTTON, button, down, 0);
+            win_capture_mouse_button(d->render_hwnd, &d->mouse_buttons, button, down);
+        }
+        return xbutton;
     }
 
     switch (msg) {
@@ -4930,24 +4915,9 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         break;
 
-    /* ---- Mouse button/wheel forwarding (only when cursor is in render area) ---- */
-    case WM_LBUTTONDOWN: case WM_LBUTTONUP:
-    case WM_RBUTTONDOWN: case WM_RBUTTONUP:
-    case WM_MBUTTONDOWN: case WM_MBUTTONUP: {
-        BOOL down = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN;
-        UINT button = (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) ? INPUT_BTN_LEFT :
-                      (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) ? INPUT_BTN_RIGHT : INPUT_BTN_MIDDLE;
-        UINT bit = 1u << button;
-        if (msg == WM_LBUTTONUP) ReleaseCapture();
-        if (d && (d->mouse_in || (!down && (d->mouse_buttons & bit)))) {
-            if (msg == WM_LBUTTONDOWN && d->render_hwnd) SetCapture(d->render_hwnd);
-            idd_pointer_event_position(d, msg, lp);
-            send_input(d, INPUT_MOUSE_BUTTON, button, down, 0);
-            if (down) d->mouse_buttons |= bit;
-            else d->mouse_buttons &= ~bit;
-        }
-        return 0;
-    }
+    case WM_CAPTURECHANGED:
+        if (d && d->mouse_buttons && (HWND)lp != d->render_hwnd) idd_flush_mouse_buttons(d);
+        break;
 
     case WM_MOUSEWHEEL:
         if (d && d->mouse_in) {

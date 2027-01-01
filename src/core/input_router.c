@@ -21,7 +21,7 @@ static int release(AsbInputRouter *r)
         if (r->vk[e][k]) ok=emit(r,INPUT_KEY_PHYSICAL,k,0,e|INPUT_KEY_UP) && ok;
     for (uint32_t k=0;k<256;++k)
         if (r->legacy[k]) ok=emit(r,INPUT_KEY,k,0,INPUT_KEY_UP) && ok;
-    for (uint32_t b=0;b<3;++b)
+    for (uint32_t b=0;b<INPUT_BTN_COUNT;++b)
         if (r->buttons&(1u<<b)) ok=emit(r,INPUT_MOUSE_BUTTON,b,0,0) && ok;
     for (uint32_t i=0;i<INPUT_PAD_SLOTS;++i)
         if (r->gamepads.attached&(1u<<i)) ok=emit(r,INPUT_PAD_REMOVE,i,0,0) && ok;
@@ -119,7 +119,7 @@ void asb_input_router_observe(AsbInputRouter *r,int agent,const InputPacket *p)
         if (!agent) r->gamepads.error[slot]=0;
         if (p->type==INPUT_PAD_REMOVE) r->gamepads.attached&=~(1u<<slot);
         else r->gamepads.attached|=1u<<slot;
-    } else if (p->type==INPUT_MOUSE_BUTTON && p->param1<3) {
+    } else if (p->type==INPUT_MOUSE_BUTTON && p->param1<INPUT_BTN_COUNT) {
         if (p->param2) r->buttons|=1u<<p->param1;
         else r->buttons&=~(1u<<p->param1);
     } else if (p->type==INPUT_KEY_PHYSICAL) {

@@ -489,6 +489,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     int               _savedHotkeyMode;
     NSUInteger        _trackingMenus;
     BOOL              _heldKeys[128];
+    uint32_t          _heldMouseButtons;
     pid_t             _postedKeys[128];
     InputPacket       _heldPackets[128];
 
@@ -1206,6 +1207,18 @@ static __weak IddDisplayWindow *g_mouseOwner;
     pthread_mutex_unlock(&_inqLock);
 }
 
+- (void)releaseViewerInput {
+    pthread_mutex_lock(&_inqLock);
+    for (uint32_t b = 0; b < INPUT_BTN_COUNT; ++b) {
+        if (_inputReady && (_heldMouseButtons & (1u << b)))
+            [self enqueueInputLocked:(InputPacket){INPUT_MAGIC, INPUT_MOUSE_BUTTON, b, 0, 0}];
+    }
+    _heldMouseButtons = 0;
+    pthread_mutex_unlock(&_inqLock);
+    [self releaseKeyboardCapture];
+    [self releaseMouseCapture];
+}
+
 /* Build the Metal device/pipeline/sampler and point the view's CAMetalLayer at them. The shaders are the
    direct MSL port of g_vs_hlsl/g_ps_hlsl in vm_display_idd.c: a fullscreen triangle (no vertex buffer)
    whose UVs sample the frame texture; the letterbox is done by the viewport+scissor at draw time, the
@@ -1335,7 +1348,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
    macOS cursor, and copy a freshly reconstructed frame into the render buffer + redraw. */
 - (void)renderTick {
     asb_mac_input_dimensions(self.vmId,[self frameWidth],[self frameHeight]);
-    if (_agentOverlay.blocksInput) { [self releaseMouseCapture];[self releaseKeyboardCapture]; }
+    if (_agentOverlay.blocksInput) [self releaseViewerInput];
     [self updateMouseCapture];
     [self flushMove];
     [self.view updateGuestCursor];
@@ -1699,18 +1712,19 @@ static __weak IddDisplayWindow *g_mouseOwner;
     if (_mousePositionRequest && ((type == INPUT_MOUSE_BUTTON && p2) || type == INPUT_MOUSE_WHEEL))
         [self fallbackMousePosition];
     InputPacket pkt = { INPUT_MAGIC, type, p1, p2, p3 };
-    /* ENQUEUE ONLY — the AppKit main thread does ZERO ch3 socket I/O. The input worker thread
-       (inputLoop) drains this ring and does the actual blocking send + owns reconnect. Any guest
-       input-helper/agent/VDD restart (or desktop/session switch) can stall ch3, but that backpressure
-       only ever stalls the worker thread — never the UI or the HTTP API served on the main run loop.
-       (A non-blocking main-thread send would not suffice: the main thread stays coupled to ch3's live
-       state and can pin in __sendto.) Bounded ring, drop-OLDEST when full (latest position wins). */
+    /* The input worker owns ch3 socket I/O and reconnects. AppKit only queues packets. */
     pthread_mutex_lock(&_inqLock);
     if (_inputReady && !_stop) [self enqueueInputLocked:pkt];
     pthread_mutex_unlock(&_inqLock);
 }
 
 - (void)enqueueInputLocked:(InputPacket)pkt {
+    if (pkt.type == INPUT_MOUSE_BUTTON && pkt.param1 < INPUT_BTN_COUNT) {
+        uint32_t bit = 1u << pkt.param1;
+        if (pkt.param2) _heldMouseButtons |= bit;
+        else if (_heldMouseButtons & bit) _heldMouseButtons &= ~bit;
+        else return;
+    }
     if (pkt.type == INPUT_MOUSE_MOVE && _gpuDisplay && _inqHead != _inqTail) {
         uint32_t last = (_inqTail + IDD_INQ_CAP - 1) % IDD_INQ_CAP;
         if (_inq[last].type == INPUT_MOUSE_MOVE) {
@@ -2054,14 +2068,6 @@ static __weak IddDisplayWindow *g_mouseOwner;
         int keyboardVersion, mouseVersion;
         int fd = asb_mac_input_viewer(_asbInput, &_stop, &keyboardVersion, &mouseVersion);
         if (fd < 0) { if (_stop) break; usleep(200000); continue; }
-        /* EPIPE not SIGPIPE: when the transport pump tears this slot down on guest-acceptor death it
-           closes our socketpair peer, so a send here must fail with EPIPE (-> reconnect), never signal. */
-        { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)); }
-        /* Genuinely non-blocking, mirroring Windows' ioctlsocket(FIONBIO) on the input socket
-           (vm_display_idd.c:1560): macOS does not reliably honor MSG_DONTWAIT on AF_UNIX SOCK_STREAM, so
-           without O_NONBLOCK the worker can still briefly block in __sendto on a full ring. With it, send
-           returns EAGAIN instantly (-> drop) and only a real error/EOF triggers reconnect. */
-        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
         pthread_mutex_lock(&_inqLock);
         _inqHead = _inqTail = 0;
         memset(_heldKeys, 0, sizeof(_heldKeys));
@@ -2094,15 +2100,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
             uint64_t moveGeneration = _mouseMoveGeneration;
             pthread_mutex_unlock(&_inqLock);
 
-            /* 2) Send the batch NON-BLOCKING — mirrors the proven Windows send_input
-               (vm_display_idd.c:504). EAGAIN/EWOULDBLOCK = ch3 send buffer momentarily full -> DROP the
-               packet, keep the connection (input is droppable; never block this worker waiting on the
-               guest). Any OTHER error, or a partial write (which would misalign the guest's fixed 20-byte
-               reads), means the channel is dead -> reconnect + resync on a fresh accept. The dead signal
-               arrives because the transport pump tears the slot down + closes our fd when the guest
-               acceptor stops draining (force-killed helper) — the ivshmem analog of an hvsocket RST — so
-               this send then fails (EPIPE) exactly like Windows. A guest that is merely slow keeps
-               draining, so EAGAIN-drop just sheds a few stale input events without dropping the link. */
+            /* Preserve button releases on backpressure. Partial packets require a new stream. */
             for (int i = 0; i < nbatch; i++) {
                 pthread_mutex_lock(&_inqLock);
                 BOOL move = batch[i].type == INPUT_MOUSE_MOVE || batch[i].type == INPUT_MOUSE_RELATIVE;
@@ -2118,7 +2116,10 @@ static __weak IddDisplayWindow *g_mouseOwner;
                 ssize_t wn = send(fd, &batch[i], sizeof(InputPacket), MSG_DONTWAIT);
                 pthread_mutex_unlock(&_inqLock);
                 if (wn == (ssize_t)sizeof(InputPacket)) continue;            /* delivered */
-                if (wn < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;  /* full -> drop */
+                if (wn < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    if (batch[i].type != INPUT_MOUSE_BUTTON || batch[i].param2) continue;
+                    if (!asb_mac_channel_write(fd, &batch[i], sizeof(InputPacket))) continue;
+                }
                 dead = YES; break;                                          /* error/partial -> reconnect */
             }
             if (dead || _stop) break;
@@ -2169,6 +2170,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
         }
         pthread_mutex_lock(&_inqLock);
         _inputReady = NO;
+        _heldMouseButtons = 0;
         _keyboardVersion = 1;
         _mouseVersion = 0;
         _inqHead = _inqTail = 0;
@@ -2646,8 +2648,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     _gamepads = nil;
     (void)notification;
     [self setClipboardSyncEnabled:NO];
-    [self releaseKeyboardCapture];
-    [self releaseMouseCapture];
+    [self releaseViewerInput];
 }
 
 - (void)applicationDidBecomeActive:(NSNotification *)notification {
@@ -2660,15 +2661,13 @@ static __weak IddDisplayWindow *g_mouseOwner;
 - (void)applicationDidResignActive:(NSNotification *)notification {
     (void)notification;
     [self setClipboardSyncEnabled:NO];
-    [self releaseKeyboardCapture];
-    [self releaseMouseCapture];
+    [self releaseViewerInput];
 }
 
 - (void)menuDidBeginTracking:(NSNotification *)notification {
     (void)notification;
     _trackingMenus++;
-    [self releaseKeyboardCapture];
-    [self releaseMouseCapture];
+    [self releaseViewerInput];
 }
 
 - (void)menuDidEndTracking:(NSNotification *)notification {
@@ -2681,7 +2680,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 - (void)windowWillMiniaturize:(NSNotification *)notification {
     (void)notification;
     [self setClipboardSyncEnabled:NO];
-    [self releaseMouseCapture];
+    [self releaseViewerInput];
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
@@ -2699,8 +2698,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     if (_stop) return;
     atomic_fetch_add(&_clipGeneration, 1);
     [self setClipboardSyncEnabled:NO];
-    [self releaseMouseCapture];
-    [self releaseKeyboardCapture];
+    [self releaseViewerInput];
     if (_eventMonitor) {
         [NSEvent removeMonitor:_eventMonitor];
         _eventMonitor = nil;
@@ -2965,7 +2963,7 @@ static CGRect idd_letterbox(double viewW, double viewH, double frameW, double fr
 - (void)otherMouseDragged:(NSEvent *)e { [self recordMove:e]; }
 - (void)sendMouseButton:(NSEvent *)e down:(BOOL)down
 {
-    if (e.buttonNumber < 0 || e.buttonNumber > INPUT_BTN_MIDDLE) return;
+    if (e.buttonNumber < 0 || e.buttonNumber >= INPUT_BTN_COUNT) return;
     [self recordMove:e];
     [self.owner flushMove];
     [self.owner sendInput:INPUT_MOUSE_BUTTON p1:(uint32_t)e.buttonNumber p2:down p3:0];

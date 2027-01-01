@@ -11,8 +11,7 @@
  */
 
 #include "../transport/asb_transport.h"
-#include "../../src/core/protocol.h"
-#include <windows.h>
+#include "../../src/backend_win/mouse_buttons.h"
 #include <cfgmgr32.h>
 #include <winioctl.h>
 #include "../gamepad/AppSandboxPad.h"
@@ -25,7 +24,8 @@
 typedef struct {
     BYTE scan[2][256];
     BYTE vk[2][256];
-} PhysicalKeyState;
+    UINT buttons;
+} HeldInput;
 
 /* ---- Logging ---- */
 
@@ -75,7 +75,7 @@ static void switch_to_input_desktop(void)
 
 /* ---- Input injection ---- */
 
-static void inject_input(const InputPacket *pkt, UINT mouse_version)
+static void inject_input(const InputPacket *pkt, UINT mouse_version, HeldInput *held)
 {
     INPUT inp;
     UINT result;
@@ -109,21 +109,12 @@ static void inject_input(const InputPacket *pkt, UINT mouse_version)
     }
     case INPUT_MOUSE_BUTTON: {
         inp.type = INPUT_MOUSE;
-        switch (pkt->param1) {
-        case INPUT_BTN_LEFT:
-            inp.mi.dwFlags = pkt->param2 ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
-            break;
-        case INPUT_BTN_RIGHT:
-            inp.mi.dwFlags = pkt->param2 ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
-            break;
-        case INPUT_BTN_MIDDLE:
-            inp.mi.dwFlags = pkt->param2 ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
-            break;
-        default:
-            return;
-        }
+        if (!win_mouse_button_input(pkt, mouse_version, &inp.mi)) return;
         result = SendInput(1, &inp, sizeof(INPUT));
-        if (result == 0)
+        if (result) {
+            if (pkt->param2) held->buttons |= 1u << pkt->param1;
+            else held->buttons &= ~(1u << pkt->param1);
+        } else
             input_log("SendInput(MOUSE_BUTTON btn=%u down=%u) failed: %lu",
                        pkt->param1, pkt->param2, GetLastError());
         break;
@@ -200,7 +191,7 @@ static void inject_relative_mouse(const InputPacket *pkt)
     SendInput(1, &inp, sizeof(inp));
 }
 
-static void inject_physical_key(const InputPacket *pkt, PhysicalKeyState *keys)
+static void inject_physical_key(const InputPacket *pkt, HeldInput *keys)
 {
     INPUT inp;
     BYTE *held;
@@ -233,7 +224,7 @@ static void inject_physical_key(const InputPacket *pkt, PhysicalKeyState *keys)
                   pkt->param2, pkt->param3, GetLastError());
 }
 
-static void release_physical_keys(PhysicalKeyState *keys)
+static void release_physical_keys(HeldInput *keys)
 {
     UINT kind, extended, code;
 
@@ -388,10 +379,19 @@ static int gamepad_worker(void *context)
 
 /* ---- Handle one host connection ---- */
 
+static void release_held_input(HeldInput *held)
+{
+    release_physical_keys(held);
+    for (UINT button = 0; button < INPUT_BTN_COUNT; ++button) {
+        InputPacket up = {INPUT_MAGIC, INPUT_MOUSE_BUTTON, button, 0, 0};
+        if (held->buttons & (1u << button)) inject_input(&up, INPUT_MOUSE_VERSION, held);
+    }
+}
+
 static void handle_conn(AsbConn *c)
 {
     InputPacket pkt;
-    PhysicalKeyState keys = {0};
+    HeldInput held = {0};
     GamepadWorker worker={.client=c};
     asb_set_timeout(c,0,2000);
     UINT keyboard_version = 1;
@@ -453,7 +453,7 @@ static void handle_conn(AsbConn *c)
             if (pkt.param3 != 0) continue;
             reply.param1 = input_keyboard_version(pkt.param1);
             if (reply.param1 != keyboard_version)
-                release_physical_keys(&keys);
+                release_physical_keys(&held);
             if (!input_reply(&worker, &reply)) {
                 input_log("Failed to send keyboard reply.");
                 break;
@@ -461,7 +461,7 @@ static void handle_conn(AsbConn *c)
             keyboard_version = reply.param1;
         } else if (pkt.type == INPUT_KEY_PHYSICAL) {
             if (keyboard_version >= INPUT_KEYBOARD_VERSION)
-                inject_physical_key(&pkt, &keys);
+                inject_physical_key(&pkt, &held);
         } else if (pkt.type == INPUT_UNICODE) {
             if (pkt.param2 && keyboard_version < INPUT_KEYBOARD_UNICODE_VERSION) continue;
             if (!inject_unicode(&pkt) && keyboard_version >= INPUT_KEYBOARD_UNICODE_VERSION) {
@@ -469,10 +469,10 @@ static void handle_conn(AsbConn *c)
                 if (!input_reply(&worker, &error)) break;
             }
         } else {
-            inject_input(&pkt, mouse_version);
+            inject_input(&pkt, mouse_version, &held);
         }
     }
-    release_physical_keys(&keys);
+    release_held_input(&held);
     stop_gamepads(&worker);
 }
 

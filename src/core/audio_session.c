@@ -6,31 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef _WIN32
-#include <winsock2.h>
-#include <windows.h>
-#include <objbase.h>
-static SRWLOCK lock = SRWLOCK_INIT;
-static CONDITION_VARIABLE mic_changed = CONDITION_VARIABLE_INIT;
-#define enter() AcquireSRWLockExclusive(&lock)
-#define leave() ReleaseSRWLockExclusive(&lock)
-#define wake() WakeAllConditionVariable(&mic_changed)
-#define wait_idle() SleepConditionVariableSRW(&mic_changed, &lock, INFINITE, 0)
-#define now_ms() GetTickCount64()
-#else
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <pthread.h>
-#include <unistd.h>
-#include <time.h>
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t mic_changed = PTHREAD_COND_INITIALIZER;
-#define enter() pthread_mutex_lock(&lock)
-#define leave() pthread_mutex_unlock(&lock)
-#define wake() pthread_cond_broadcast(&mic_changed)
-#define wait_idle() pthread_cond_wait(&mic_changed, &lock)
-#define now_ms() (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000)
-#endif
+#include "audio_session_sync.h"
 
 struct AsbMicrophone {
     struct AsbMicrophone *next;
@@ -43,7 +19,7 @@ struct AsbMicrophone {
     unsigned frames;
     int16_t live[ASB_MIC_FRAMES * 10];
     unsigned buffered;
-    uint64_t start, reported;
+    uint64_t start, reported, retry_probe_at;
 #ifdef _WIN32
     HANDLE thread;
 #else
@@ -125,6 +101,18 @@ void asb_mic_viewer_focus(uint64_t id, int focused, int allow_background)
 static int sharing(AsbMicrophone *m)
 {
     return m->status.enabled && m->id == live_viewer && (!capture_owner || capture_owner == m);
+}
+
+static int probe_or_wait(AsbMicrophone *m)
+{
+    if (sharing(m)) return 1;
+    uint64_t now = now_ms();
+    if (m->retry_probe_at && now >= m->retry_probe_at) {
+        m->retry_probe_at = 0;
+        return 1;
+    }
+    mic_wait(m->retry_probe_at ? (unsigned)(m->retry_probe_at - now) : 0);
+    return 0;
 }
 
 static int live_capture(AsbMicrophone *m)
@@ -321,10 +309,9 @@ static void *microphone_thread(void *arg)
             memcpy(packet.pcm, m->live, count * 2);
             m->buffered -= count;
             memmove(m->live, m->live + count, m->buffered * 2);
-        } else if (sharing(m)) {
+        } else if (probe_or_wait(m)) {
             probe = 1;
         } else {
-            wait_idle();
             continue;
         }
         packet.bytes = probe ? ASB_MIC_PROBE : count * 2 | (final ? ASB_MIC_FINAL : 0);
@@ -422,9 +409,17 @@ static int mic_reply(AsbMicrophone *m, uint32_t value)
     if (m) {
         enter();
         m->status.supported = !m->stop && value == ASB_MIC_READY;
-        if (!m->status.supported) {
+        if (m->status.supported) {
+            m->retry_probe_at = 0;
+            if (m->status.error == ASB_NOT_IMPLEMENTED) m->status.error = 0;
+            wake();
+        } else if (!m->stop) {
             m->status.authorized = 0;
             m->status.error = ASB_NOT_IMPLEMENTED;
+            /* An explicit reply identifies a mic-aware guest. Playback-only guests
+               never answer the opening probe, so leave those connections alone. */
+            m->retry_probe_at = now_ms() + 1000;
+            if (!start_worker(m)) m->status.error = ASB_MEMORY;
             cancel_audio(m);
         }
         leave();

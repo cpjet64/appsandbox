@@ -46,7 +46,8 @@ static int emit(void *context,const InputPacket *packet)
     if (s->connection==INVALID_SOCKET) return 0;
     int n=send(s->connection,(const char *)packet,sizeof(*packet),0);
     if (n==sizeof(*packet)) return 1;
-    if (packet->type!=INPUT_PAD_REMOVE && n==SOCKET_ERROR && WSAGetLastError()==WSAEWOULDBLOCK) return 0;
+    BOOL release=packet->type==INPUT_PAD_REMOVE || (packet->type==INPUT_MOUSE_BUTTON && !packet->param2);
+    if (!release && n==SOCKET_ERROR && WSAGetLastError()==WSAEWOULDBLOCK) return 0;
     shutdown(s->connection,SD_BOTH);
     return 0;
 }

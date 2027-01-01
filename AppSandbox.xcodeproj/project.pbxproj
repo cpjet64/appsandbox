@@ -290,6 +290,7 @@
         A5BF20000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = usb_device.h; sourceTree = "<group>"; };
         A5BF10000000000000000016 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = idd_io.h; sourceTree = "<group>"; };
         A5BF10000000000000000014 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = audio_session.h; sourceTree = "<group>"; };
+        A5BF90000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = audio_session_sync.h; sourceTree = "<group>"; };
         A5BF10000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = viewer_options.h; sourceTree = "<group>"; };
         A5BF00000000000000000014 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = api_json.h; sourceTree = "<group>"; };
         A5BF00000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = api_contract.h; sourceTree = "<group>"; };
@@ -631,6 +632,7 @@
                 A5BF20000000000000000014,
                 A5BF10000000000000000016,
                 A5BF10000000000000000014,
+                A5BF90000000000000000001,
                 A5BF10000000000000000015,
                 A5BF00000000000000000014,
                 A5BF00000000000000000015,

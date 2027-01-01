@@ -48,7 +48,8 @@ static int emit(void *context,const InputPacket *packet)
     if (s->fd<0 || !s->connected) return 0;
     ssize_t n=send(s->fd,packet,sizeof(*packet),0);
     if (n==(ssize_t)sizeof(*packet)) return 1;
-    if (packet->type!=INPUT_PAD_REMOVE && n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) return 0;
+    int release=packet->type==INPUT_PAD_REMOVE || (packet->type==INPUT_MOUSE_BUTTON && !packet->param2);
+    if (!release && n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) return 0;
     shutdown(s->fd,SHUT_RDWR);return 0;
 }
 
@@ -289,6 +290,7 @@ int asb_mac_input_viewer(AsbMacInput *s,const volatile int *stop,int *keyboard,i
     setsockopt(pair[0],SOL_SOCKET,SO_NOSIGPIPE,&yes,sizeof(yes));setsockopt(pair[1],SOL_SOCKET,SO_NOSIGPIPE,&yes,sizeof(yes));
     fcntl(pair[0],F_SETFD,FD_CLOEXEC);fcntl(pair[1],F_SETFD,FD_CLOEXEC);
     fcntl(pair[0],F_SETFL,fcntl(pair[0],F_GETFL)|O_NONBLOCK);
+    fcntl(pair[1],F_SETFL,fcntl(pair[1],F_GETFL)|O_NONBLOCK);
     pthread_mutex_lock(&s->lock);
     ++s->claiming;
     pthread_cond_broadcast(&s->changed);

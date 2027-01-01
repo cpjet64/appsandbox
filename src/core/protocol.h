@@ -38,6 +38,9 @@
 #define INPUT_BTN_LEFT        0
 #define INPUT_BTN_RIGHT       1
 #define INPUT_BTN_MIDDLE      2
+#define INPUT_BTN_X1          3
+#define INPUT_BTN_X2          4
+#define INPUT_BTN_COUNT       5
 #define INPUT_KEY_EXTENDED    1
 #define INPUT_KEY_UP          2
 
@@ -49,6 +52,8 @@
  * (Pause/Break, Print Screen, Sleep, or browser/media/launch keys).
  * MOUSE_QUERY/REPLY: param1 = mouse version, param2 = echoed request ID, param3 = 0.
  * Without a matching mouse reply, senders retain absolute mouse movement.
+ * MOUSE_BUTTON: param1 = INPUT_BTN_* ID, param2 = 1 for down or 0 for up, param3 = 0.
+ * Send X1/X2 after MOUSE_QUERY negotiation. Legacy display DLLs used X/Y here.
  * MOUSE_RELATIVE: param1/param2 = signed int32 X/Y deltas, param3 = 0.
  * POSITION_QUERY: param1 = request ID, param2/param3 = 0.
  * POSITION_REPLY: param1/param2 = physical guest-screen X/Y, param3 = request ID.
